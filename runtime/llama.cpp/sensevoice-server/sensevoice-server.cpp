@@ -202,13 +202,19 @@ struct SenseVoice {
             // requested language token so the encoder is conditioned on it.
             const std::string tok="<|"+force_lang+"|>";
             int lid=-1; for(int i=0;i<(int)vocab.size();i++) if(vocab[i]==tok){ lid=i; break; }
-            if(lid>=0 && lid!=qtok[0]){
+            ggml_tensor* embl=m.g("embed.weight");
+            int Vmeta=m.c.vocab;
+            fprintf(stderr,"[server] lang debug: nq=%d F=%d vocab_size=%zu Vmeta=%d lid=%d qtok0=%d embed=%p\n",
+                    nq,F,vocab.size(),Vmeta,lid,nq>0?qtok[0]:-1,(void*)embl);
+            if(embl && lid>=0 && lid<Vmeta && lid!=qtok[0]){
                 qtok[0]=lid;
-                const float*emb=(const float*)m.g("embed.weight")->data;
+                const float*emb=(const float*)embl->data;
                 memcpy(emb_qtok.data(), emb+(size_t)lid*F, (size_t)F*sizeof(float));
                 fprintf(stderr,"[server] forcing language %s (token id=%d)\n",force_lang.c_str(),lid);
             } else if(lid<0){
                 fprintf(stderr,"[server] warning: token %s not found; keeping auto language\n",tok.c_str());
+            } else {
+                fprintf(stderr,"[server] warning: token %s id %d unusable (Vmeta=%d); keeping auto language\n",tok.c_str(),lid,Vmeta);
             }
         }
         V=m.c.vocab; emit_ids = vocab.empty();
