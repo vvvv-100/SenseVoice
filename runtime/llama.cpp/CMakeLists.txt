@@ -45,6 +45,12 @@ funasr_add(llama-funasr-sensevoice funasr-sensevoice/funasr-sensevoice.cpp ggml)
 funasr_add(llama-funasr-vad funasr-vad/funasr-vad.cpp ggml)
 funasr_add(sensevoice-server sensevoice-server/sensevoice-server.cpp ggml)
 
+if(WIN32)
+    # sensevoice-server includes miniaudio (pulls <windows.h>) before httplib.h
+    # (pulls <winsock2.h>). Keep <windows.h> from dragging in legacy <winsock.h>.
+    target_compile_definitions(sensevoice-server PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
+
 enable_testing()
 add_executable(server-utils-test tests/server_utils_test.cpp)
 target_include_directories(server-utils-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sensevoice-server)
