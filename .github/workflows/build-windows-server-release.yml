@@ -1,0 +1,51 @@
+name: build windows sensevoice-server release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-windows-server-release.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-server-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S runtime/llama.cpp -B build/llama-cpp -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+
+      - name: Build sensevoice-server
+        run: cmake --build build/llama-cpp --config Release --target sensevoice-server --parallel 4
+
+      - name: Collect binary
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path build/llama-cpp -Recurse -Filter sensevoice-server.exe -File | Select-Object -First 1
+          if (-not $exe) { throw "sensevoice-server.exe not found" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $exe.FullName dist/sensevoice-server.exe
+          Get-Item dist/sensevoice-server.exe | Format-List Name, Length
+
+      - name: Publish release asset
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "sensevoice-server-windows-${{ github.run_number }}"
+          $notes = @"
+          CPU-only Windows x64 build of sensevoice-server (SenseVoiceSmall on ggml).
+          Commit: ${{ github.sha }}
+          Build: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          "@
+          gh release create $tag dist/sensevoice-server.exe --title "SenseVoice Server (Windows x64) build ${{ github.run_number }}" --notes $notes --latest
