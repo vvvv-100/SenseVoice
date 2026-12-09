@@ -857,6 +857,9 @@ private:
 
     void finalize_segment(httplib::ws::WebSocket& ws, int sms, int ems){
         int off=(int)((int64_t)sms*16), end=(int)((int64_t)ems*16);
+        // Right-pad by ~200ms so the last syllable is not clipped at the VAD
+        // segment boundary (a common source of dropped trailing characters).
+        end += 200*16;
         if(end>(int)samples_.size())end=(int)samples_.size();
         if(end-off<WINLEN) return;
         std::vector<float> seg(samples_.begin()+off, samples_.begin()+end);
