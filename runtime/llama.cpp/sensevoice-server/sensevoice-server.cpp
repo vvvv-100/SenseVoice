@@ -204,12 +204,15 @@ struct SenseVoice {
             int lid=-1; for(int i=0;i<(int)vocab.size();i++) if(vocab[i]==tok){ lid=i; break; }
             ggml_tensor* embl=m.g("embed.weight");
             int Vmeta=m.c.vocab;
-            fprintf(stderr,"[server] lang debug: nq=%d F=%d vocab_size=%zu Vmeta=%d lid=%d qtok0=%d embed=%p\n",
-                    nq,F,vocab.size(),Vmeta,lid,nq>0?qtok[0]:-1,(void*)embl);
-            if(embl && lid>=0 && lid<Vmeta && lid!=qtok[0]){
+            size_t row = embl ? (size_t)embl->ne[0] : 0;
+            size_t nbytes = embl ? ggml_nbytes(embl) : 0;
+            size_t need = ((size_t)lid*row + (size_t)F) * sizeof(float);
+            fprintf(stderr,"[server] lang debug: nq=%d F=%d vocab_size=%zu Vmeta=%d lid=%d qtok0=%d embed=%p ne0=%zu ne1=%lld nbytes=%zu need=%zu\n",
+                    nq,F,vocab.size(),Vmeta,lid,nq>0?qtok[0]:-1,(void*)embl,row,embl?(long long)embl->ne[1]:0,nbytes,need);
+            if(embl && lid>=0 && lid<Vmeta && lid!=qtok[0] && need<=nbytes){
                 qtok[0]=lid;
                 const float*emb=(const float*)embl->data;
-                memcpy(emb_qtok.data(), emb+(size_t)lid*F, (size_t)F*sizeof(float));
+                memcpy(emb_qtok.data(), emb+(size_t)lid*row, (size_t)F*sizeof(float));
                 fprintf(stderr,"[server] forcing language %s (token id=%d)\n",force_lang.c_str(),lid);
             } else if(lid<0){
                 fprintf(stderr,"[server] warning: token %s not found; keeping auto language\n",tok.c_str());
