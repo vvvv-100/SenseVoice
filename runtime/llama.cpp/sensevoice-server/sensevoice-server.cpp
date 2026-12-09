@@ -198,26 +198,29 @@ struct SenseVoice {
         if(nq>0){ const float*emb=(const float*)m.g("embed.weight")->data;
             for(int i=0;i<nq;i++) memcpy(emb_qtok.data()+(size_t)i*F, emb+(size_t)qtok[i]*F, (size_t)F*sizeof(float)); }
         if(!force_lang.empty() && nq>0){
-            // The first query token is the language id (0 = <|auto|>). Swap in the
-            // requested language token so the encoder is conditioned on it.
-            const std::string tok="<|"+force_lang+"|>";
-            int lid=-1; for(int i=0;i<(int)vocab.size();i++) if(vocab[i]==tok){ lid=i; break; }
+            // The first query token is the language id. SenseVoice uses a small fixed
+            // special-token table (FunASR lid_dict), NOT the CTC output vocab:
+            //   auto=0, zh=3, en=4, yue=7, ja=11, ko=12, nospeech=13
+            int lid=-1;
+            if(force_lang=="auto") lid=0;
+            else if(force_lang=="zh") lid=3;
+            else if(force_lang=="en") lid=4;
+            else if(force_lang=="yue") lid=7;
+            else if(force_lang=="ja"||force_lang=="jp") lid=11;
+            else if(force_lang=="ko") lid=12;
+            else if(force_lang=="nospeech") lid=13;
             ggml_tensor* embl=m.g("embed.weight");
-            int Vmeta=m.c.vocab;
-            size_t row = embl ? (size_t)embl->ne[0] : 0;
-            size_t nbytes = embl ? ggml_nbytes(embl) : 0;
-            size_t need = ((size_t)lid*row + (size_t)F) * sizeof(float);
-            fprintf(stderr,"[server] lang debug: nq=%d F=%d vocab_size=%zu Vmeta=%d lid=%d qtok0=%d embed=%p ne0=%zu ne1=%lld nbytes=%zu need=%zu\n",
-                    nq,F,vocab.size(),Vmeta,lid,nq>0?qtok[0]:-1,(void*)embl,row,embl?(long long)embl->ne[1]:0,nbytes,need);
-            if(embl && lid>=0 && lid<Vmeta && lid!=qtok[0] && need<=nbytes){
+            if(embl && lid>=0 && lid<(int)embl->ne[1] && lid!=qtok[0]){
                 qtok[0]=lid;
-                const float*emb=(const float*)embl->data;
-                memcpy(emb_qtok.data(), emb+(size_t)lid*row, (size_t)F*sizeof(float));
-                fprintf(stderr,"[server] forcing language %s (token id=%d)\n",force_lang.c_str(),lid);
+                size_t row=(size_t)embl->ne[0];
+                size_t cp=row<(size_t)F?row:(size_t)F;
+                memcpy(emb_qtok.data(), (const float*)embl->data+(size_t)lid*row, cp*sizeof(float));
+                if(cp<(size_t)F) std::fill(emb_qtok.begin()+cp, emb_qtok.begin()+F, 0.0f);
+                fprintf(stderr,"[server] forcing language %s (lid token %d)\n",force_lang.c_str(),lid);
             } else if(lid<0){
-                fprintf(stderr,"[server] warning: token %s not found; keeping auto language\n",tok.c_str());
+                fprintf(stderr,"[server] warning: unknown --lang %s; keeping auto\n",force_lang.c_str());
             } else {
-                fprintf(stderr,"[server] warning: token %s id %d unusable (Vmeta=%d); keeping auto language\n",tok.c_str(),lid,Vmeta);
+                fprintf(stderr,"[server] warning: lid %d out of range; keeping auto\n",lid);
             }
         }
         V=m.c.vocab; emit_ids = vocab.empty();
