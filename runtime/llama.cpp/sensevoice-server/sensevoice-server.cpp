@@ -163,6 +163,7 @@ struct SenseVoice {
     model m; int F=560,V=-1,nq=0,nthreads=8;
     std::vector<int> qtok; std::vector<std::string> vocab;
     bool emit_ids=false;
+    std::string force_lang;                  // non-empty -> override the lid query token
     std::mutex dec;   // serializes the ggml forward (single-CPU edge target)
     int ngl=0;                              // >0 -> run the whole model on CUDA device 0
     std::vector<float> emb_qtok;            // host copy of the query-token embedding rows
@@ -196,6 +197,20 @@ struct SenseVoice {
         emb_qtok.resize((size_t)nq*F);
         if(nq>0){ const float*emb=(const float*)m.g("embed.weight")->data;
             for(int i=0;i<nq;i++) memcpy(emb_qtok.data()+(size_t)i*F, emb+(size_t)qtok[i]*F, (size_t)F*sizeof(float)); }
+        if(!force_lang.empty() && nq>0){
+            // The first query token is the language id (0 = <|auto|>). Swap in the
+            // requested language token so the encoder is conditioned on it.
+            const std::string tok="<|"+force_lang+"|>";
+            int lid=-1; for(int i=0;i<(int)vocab.size();i++) if(vocab[i]==tok){ lid=i; break; }
+            if(lid>=0 && lid!=qtok[0]){
+                qtok[0]=lid;
+                const float*emb=(const float*)m.g("embed.weight")->data;
+                memcpy(emb_qtok.data(), emb+(size_t)lid*F, (size_t)F*sizeof(float));
+                fprintf(stderr,"[server] forcing language %s (token id=%d)\n",force_lang.c_str(),lid);
+            } else if(lid<0){
+                fprintf(stderr,"[server] warning: token %s not found; keeping auto language\n",tok.c_str());
+            }
+        }
         V=m.c.vocab; emit_ids = vocab.empty();
         return V>0 && m.ctx_w!=nullptr;
     }
@@ -289,7 +304,9 @@ struct SenseVoice {
             if(am!=prev && am!=m.c.blank) seg_ids.push_back(am); prev=am; }
         ggml_gallocr_free(ga); ggml_free(c);
         if(!is_gpu) ggml_backend_free(be);
-        return emit_ids ? sv_out{} : detok_sv_full(seg_ids,vocab,keep_tags);
+        sv_out o = emit_ids ? sv_out{} : detok_sv_full(seg_ids,vocab,keep_tags);
+        if(!force_lang.empty()) o.language = force_lang;
+        return o;
     }
 
     sv_out transcribe_wav(const std::vector<float>& wav,bool keep_tags){
@@ -350,7 +367,7 @@ struct VadStream {
     ggml_tensor* g(const std::string&n){auto it=t.find(n); return it==t.end()?nullptr:it->second;}
 
     int idim=400,pd=128,nl=4,lorder=20,od=248,lm=5,ln=1;
-    int nthreads=8, max_seg_ms=30000;
+    int nthreads=8, max_seg_ms=30000, end_sil_ms=0;   // end_sil_ms>0 overrides the silence schedule
 
     std::vector<float> wav;               // accumulated 16k mono f32 samples
     int stepped=0;                        // frames already pushed through the SM
@@ -393,9 +410,14 @@ struct VadStream {
     }
 
     void recompute(){
-        int s; if(acc<=10000)s=2000; else if(acc<=20000)s=1000; else if(acc<=30000)s=800;
-        else if(acc<=40000)s=600; else if(acc<=50000)s=400; else if(acc<=60000)s=200; else s=100;
-        int ms=s-150; if(ms<0)ms=0; max_end_sil=ms/FR;
+        if(end_sil_ms>0){
+            // Fixed trailing-silence threshold: snappier dictation end-pointing.
+            max_end_sil=end_sil_ms/FR; if(max_end_sil<1)max_end_sil=1;
+        } else {
+            int s; if(acc<=10000)s=2000; else if(acc<=20000)s=1000; else if(acc<=30000)s=800;
+            else if(acc<=40000)s=600; else if(acc<=50000)s=400; else if(acc<=60000)s=200; else s=100;
+            int ms=s-150; if(ms<0)ms=0; max_end_sil=ms/FR;
+        }
         end_lookback=max_end_sil-lookahead_end-1; if(end_lookback<0)end_lookback=0;
     }
     void reset_sm(){
@@ -593,7 +615,7 @@ struct VadStream {
 struct ServerCtx {
     SenseVoice sv;
     std::string vad_path;
-    int nthreads=8, partial_ms=400, vad_maxseg=30000, vad_slot_ms=2000;
+    int nthreads=8, partial_ms=400, vad_maxseg=30000, vad_slot_ms=2000, end_sil_ms=0;
     size_t max_session_samples=(size_t)FS*300;
     bool keep_tags=false;
     std::atomic<int> connections{0};
@@ -736,6 +758,7 @@ private:
         vad_.reset(new VadStream());
         vad_->nthreads = ctx_.nthreads;
         vad_->max_seg_ms = ctx_.vad_maxseg;
+        vad_->end_sil_ms = ctx_.end_sil_ms;
         if(!vad_->load(ctx_.vad_path.c_str())){ vad_.reset(); fprintf(stderr,"[ws] VAD load failed; single-turn mode\n"); return; }
         if(!samples_.empty()) vad_->feed(samples_.data(), samples_.size());
     }
@@ -884,12 +907,14 @@ static void usage(const char* a0){
 "  -ngl, --ngl <N>        layers offloaded to CUDA GPU; any value > 0 runs the whole\n"
 "                         model on device 0 (default 0 = CPU). Needs a GGML_CUDA build.\n"
 "      --keep-tags        keep <|lang|>/<|emo|>/<|event|> meta tokens in text\n"
+"  -l, --lang <code>      force language id (zh/en/yue/ja/ko/...; default auto-detect)\n"
 "      --threads <N>      ggml compute threads (default 8)\n"
       "      --partial-ms <N>   partial-transcription cadence for WS streaming (default 400)\n"
       "      --vad-maxseg <ms>  max single VAD segment, ms (default 30000)\n"
       "      --vad-slot-ms <ms>  idle slot: when no audible chunk arrives within this window,\n"
       "                         the VAD buffers are finalized and reset until new chunks come\n"
       "                         in (default 2000; idle sessions stop burning CPU)\n"
+"      --end-sil-ms <ms>  fixed trailing silence for WS end-pointing (default 0 = built-in schedule)\n"
 "      --read-timeout-s <N> socket read timeout, s (default 300)\n"
 "      --web <dir>        serve a static directory at / (mic webui; open http://host:port/)\n"
 "      --max-connections <N> maximum active WebSocket clients (default 4)\n"
@@ -910,10 +935,11 @@ static void usage(const char* a0){
 
 int main(int argc, char** argv){
     std::string model_path, vad_path, webdir, host="127.0.0.1";
-    int port=8040, threads=8, partial_ms=400, vad_maxseg=30000, vad_slot_ms=2000, read_timeout_s=300;
+    int port=8040, threads=8, partial_ms=400, vad_maxseg=30000, vad_slot_ms=2000, read_timeout_s=300, end_sil_ms=0;
     int max_connections=4, max_audio_seconds=300;
     int ngl=0;
     bool keep_tags=false;
+    std::string lang;
     std::vector<std::string> pos;
     int i=1;
     for(;i<argc;i++){
@@ -928,6 +954,8 @@ int main(int argc, char** argv){
         else if(a=="--partial-ms") partial_ms=atoi(take("--partial-ms"));
         else if(a=="--vad-maxseg") vad_maxseg=atoi(take("--vad-maxseg"));
         else if(a=="--vad-slot-ms") vad_slot_ms=atoi(take("--vad-slot-ms"));
+        else if(a=="--end-sil-ms") end_sil_ms=atoi(take("--end-sil-ms"));
+        else if(a=="-l"||a=="--lang"||a=="--language") lang=take(a.c_str());
         else if(a=="--read-timeout-s") read_timeout_s=atoi(take("--read-timeout-s"));
         else if(a=="--max-connections"||a=="--max-conn") max_connections=atoi(take(a.c_str()));
         else if(a=="--max-audio-seconds") max_audio_seconds=atoi(take("--max-audio-seconds"));
@@ -940,15 +968,17 @@ int main(int argc, char** argv){
     if(threads<1) threads=1;
     if(partial_ms<50) partial_ms=50;
     if(vad_slot_ms<50) vad_slot_ms=50;
+    if(end_sil_ms<0) end_sil_ms=0;
     if(max_connections<1 || max_connections>128){ fprintf(stderr,"--max-connections must be between 1 and 128\n"); return 1; }
     if(max_audio_seconds<1 || max_audio_seconds>3600){ fprintf(stderr,"--max-audio-seconds must be between 1 and 3600\n"); return 1; }
     if(model_path.empty()){ usage(argv[0]); return 1; }
 
     ServerCtx ctx;
     ctx.nthreads=threads; ctx.partial_ms=partial_ms; ctx.vad_maxseg=vad_maxseg;
-    ctx.vad_slot_ms=vad_slot_ms;
+    ctx.vad_slot_ms=vad_slot_ms; ctx.end_sil_ms=end_sil_ms;
     ctx.max_session_samples=(size_t)FS*(size_t)max_audio_seconds;
     ctx.keep_tags=keep_tags; ctx.vad_path=vad_path;
+    ctx.sv.force_lang=lang;
 
     fprintf(stderr,"[server] loading %s ...\n",model_path.c_str());
     if(!ctx.sv.load(model_path.c_str())){ fprintf(stderr,"load model failed\n"); return 1; }
