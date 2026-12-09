@@ -627,7 +627,7 @@ struct VadStream {
 struct ServerCtx {
     SenseVoice sv;
     std::string vad_path;
-    int nthreads=8, partial_ms=400, vad_maxseg=30000, vad_slot_ms=2000, end_sil_ms=0;
+    int nthreads=8, partial_ms=400, vad_maxseg=30000, vad_slot_ms=2000, end_sil_ms=0, tail_pad_ms=120;
     size_t max_session_samples=(size_t)FS*300;
     bool keep_tags=false;
     std::atomic<int> connections{0};
@@ -857,9 +857,11 @@ private:
 
     void finalize_segment(httplib::ws::WebSocket& ws, int sms, int ems){
         int off=(int)((int64_t)sms*16), end=(int)((int64_t)ems*16);
-        // Right-pad by ~200ms so the last syllable is not clipped at the VAD
-        // segment boundary (a common source of dropped trailing characters).
-        end += 200*16;
+        // Right-pad so the last syllable is not clipped at the VAD segment
+        // boundary (a common source of dropped trailing characters). Tunable
+        // via --tail-pad-ms; larger values recover more but can duplicate the
+        // first syllable of the next segment.
+        end += ctx_.tail_pad_ms*16;
         if(end>(int)samples_.size())end=(int)samples_.size();
         if(end-off<WINLEN) return;
         std::vector<float> seg(samples_.begin()+off, samples_.begin()+end);
@@ -930,6 +932,8 @@ static void usage(const char* a0){
       "                         the VAD buffers are finalized and reset until new chunks come\n"
       "                         in (default 2000; idle sessions stop burning CPU)\n"
 "      --end-sil-ms <ms>  fixed trailing silence for WS end-pointing (default 0 = built-in schedule)\n"
+"      --tail-pad-ms <ms> right-pad each finalized segment to avoid clipped last syllables\n"
+"                         (default 120; larger recovers more but may duplicate the next word)\n"
 "      --read-timeout-s <N> socket read timeout, s (default 300)\n"
 "      --web <dir>        serve a static directory at / (mic webui; open http://host:port/)\n"
 "      --max-connections <N> maximum active WebSocket clients (default 4)\n"
@@ -950,7 +954,7 @@ static void usage(const char* a0){
 
 int main(int argc, char** argv){
     std::string model_path, vad_path, webdir, host="127.0.0.1";
-    int port=8040, threads=8, partial_ms=400, vad_maxseg=30000, vad_slot_ms=2000, read_timeout_s=300, end_sil_ms=0;
+    int port=8040, threads=8, partial_ms=400, vad_maxseg=30000, vad_slot_ms=2000, read_timeout_s=300, end_sil_ms=0, tail_pad_ms=120;
     int max_connections=4, max_audio_seconds=300;
     int ngl=0;
     bool keep_tags=false;
@@ -970,6 +974,7 @@ int main(int argc, char** argv){
         else if(a=="--vad-maxseg") vad_maxseg=atoi(take("--vad-maxseg"));
         else if(a=="--vad-slot-ms") vad_slot_ms=atoi(take("--vad-slot-ms"));
         else if(a=="--end-sil-ms") end_sil_ms=atoi(take("--end-sil-ms"));
+        else if(a=="--tail-pad-ms") tail_pad_ms=atoi(take("--tail-pad-ms"));
         else if(a=="-l"||a=="--lang"||a=="--language") lang=take(a.c_str());
         else if(a=="--read-timeout-s") read_timeout_s=atoi(take("--read-timeout-s"));
         else if(a=="--max-connections"||a=="--max-conn") max_connections=atoi(take(a.c_str()));
@@ -984,13 +989,15 @@ int main(int argc, char** argv){
     if(partial_ms<50) partial_ms=50;
     if(vad_slot_ms<50) vad_slot_ms=50;
     if(end_sil_ms<0) end_sil_ms=0;
+    if(tail_pad_ms<0) tail_pad_ms=0;
+    if(tail_pad_ms>1000) tail_pad_ms=1000;
     if(max_connections<1 || max_connections>128){ fprintf(stderr,"--max-connections must be between 1 and 128\n"); return 1; }
     if(max_audio_seconds<1 || max_audio_seconds>3600){ fprintf(stderr,"--max-audio-seconds must be between 1 and 3600\n"); return 1; }
     if(model_path.empty()){ usage(argv[0]); return 1; }
 
     ServerCtx ctx;
     ctx.nthreads=threads; ctx.partial_ms=partial_ms; ctx.vad_maxseg=vad_maxseg;
-    ctx.vad_slot_ms=vad_slot_ms; ctx.end_sil_ms=end_sil_ms;
+    ctx.vad_slot_ms=vad_slot_ms; ctx.end_sil_ms=end_sil_ms; ctx.tail_pad_ms=tail_pad_ms;
     ctx.max_session_samples=(size_t)FS*(size_t)max_audio_seconds;
     ctx.keep_tags=keep_tags; ctx.vad_path=vad_path;
     ctx.sv.force_lang=lang;
